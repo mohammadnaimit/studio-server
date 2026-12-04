@@ -7,6 +7,7 @@ import {
   getHourlySlots,
   isValidStudioHours,
 } from "./availability.js";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 const app = express();
 const port = 8000;
 
@@ -30,7 +31,7 @@ const db = mongoClient?.db("StudioSpace");
 const studiosCollection = db?.collection("studios");
 const bookingsCollection = db?.collection("bookings");
 
-const verifyToken = (req: Request, res: Response, next: () => void) => {
+const verifyToken = async (req: Request, res: Response, next: () => void) => {
   const authHeader = req.headers.authorization;
   if (!authHeader) {
     return res.status(401).send({ msg: "Unauthorized" });
@@ -39,11 +40,20 @@ const verifyToken = (req: Request, res: Response, next: () => void) => {
   if (!token) {
     return res.status(403).send({ msg: "Unauthorizer" });
   }
-  
-  next();
+
+  const JWKS = createRemoteJWKSet(
+    new URL(`http://localhost:3000/api/auth/jwks`),
+  );
+
+  try {
+    const { payload } = await jwtVerify(token, JWKS);
+    next();
+  } catch (err) {
+    return res.status(403).send({ msg: "Invalid token" });
+  }
 };
 
-app.post("/add-studio", async (req: Request, res: Response) => {
+app.post("/add-studio", verifyToken, async (req: Request, res: Response) => {
   const data = req.body;
   const defaultHours = getDefaultStudioHours();
   const openingTime = data.openingTime ?? defaultHours.openingTime;
@@ -62,7 +72,7 @@ app.post("/add-studio", async (req: Request, res: Response) => {
   res.send(result);
 });
 
-app.get("/studios", async (req: Request, res: Response) => {
+app.get("/studios", verifyToken, async (req: Request, res: Response) => {
   const result = await studiosCollection?.find().toArray();
   res.send(result);
 });
@@ -132,7 +142,7 @@ app.get("/studio/:id/availability", async (req: Request, res: Response) => {
   });
 });
 
-app.patch("/studio/:id", async (req: Request, res: Response) => {
+app.patch("/studio/:id", verifyToken, async (req: Request, res: Response) => {
   const { id } = req.params as { id: string };
   const updatedData = req.body;
   if ("openingTime" in updatedData || "closingTime" in updatedData) {
@@ -169,7 +179,7 @@ app.patch("/studio/:id", async (req: Request, res: Response) => {
   res.json(result);
 });
 
-app.delete("/studio/:id", async (req: Request, res: Response) => {
+app.delete("/studio/:id", verifyToken, async (req: Request, res: Response) => {
   const { id } = req.params as { id: string };
   const result = await studiosCollection?.deleteOne({ _id: new ObjectId(id) });
   res.json(result);
@@ -260,7 +270,7 @@ app.post("/booking", async (req: Request, res: Response) => {
   res.status(201).send(result);
 });
 
-app.get("/bookings", async (req: Request, res: Response) => {
+app.get("/bookings", verifyToken, async (req: Request, res: Response) => {
   const result = await bookingsCollection?.find().toArray();
   res.send(result);
 });
