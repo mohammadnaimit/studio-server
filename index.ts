@@ -30,6 +30,19 @@ const db = mongoClient?.db("StudioSpace");
 const studiosCollection = db?.collection("studios");
 const bookingsCollection = db?.collection("bookings");
 
+const verifyToken = (req: Request, res: Response, next: () => void) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader) {
+    return res.status(401).send({ msg: "Unauthorized" });
+  }
+  const token = authHeader.split(" ")[1];
+  if (!token) {
+    return res.status(403).send({ msg: "Unauthorizer" });
+  }
+  
+  next();
+};
+
 app.post("/add-studio", async (req: Request, res: Response) => {
   const data = req.body;
   const defaultHours = getDefaultStudioHours();
@@ -54,7 +67,7 @@ app.get("/studios", async (req: Request, res: Response) => {
   res.send(result);
 });
 
-app.get("/studio/:id", async (req: Request, res: Response) => {
+app.get("/studio/:id", verifyToken, async (req: Request, res: Response) => {
   const { id } = req.params as { id: string };
   const result = await studiosCollection?.findOne({ _id: new ObjectId(id) });
   res.send(result);
@@ -170,7 +183,7 @@ app.patch("/booking/:id", async (req: Request, res: Response) => {
   }
 
   const result = await bookingsCollection?.updateOne(
-    {_id: new ObjectId(id), status: "Pending"},
+    { _id: new ObjectId(id), status: "Pending" },
     { $set: { status: "Cancelled" } },
   );
 
