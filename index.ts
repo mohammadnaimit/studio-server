@@ -60,6 +60,26 @@ app.delete("/studio/:id", async (req: Request, res: Response) => {
   res.json(result);
 });
 
+app.patch("/booking/:id", async (req: Request, res: Response) => {
+  const { id } = req.params as { id: string };
+  if (!ObjectId.isValid(id)) {
+    res.status(400).send("Invalid booking ID");
+    return;
+  }
+
+  const result = await bookingsCollection?.updateOne(
+    {_id: new ObjectId(id), status: "Pending"},
+    { $set: { status: "Cancelled" } },
+  );
+
+  if (!result?.matchedCount) {
+    res.status(404).send("Pending booking not found");
+    return;
+  }
+
+  res.send(result);
+});
+
 app.post("/booking", async (req: Request, res: Response) => {
   const data = req.body;
   const result = await bookingsCollection?.insertOne(data);
@@ -78,3 +98,5 @@ app.get("/", (req: Request, res: Response) => {
 app.listen(port, () => {
   console.log(`Example app listening on port ${port}`);
 });
+
+export default app;
