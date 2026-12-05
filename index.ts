@@ -341,14 +341,25 @@ app.post("/booking", verifyToken, async (req: AuthenticatedRequest, res: Respons
     return res.status(400).send("The selected time is outside studio booking hours");
   }
 
-  const existingBooking = await bookingsCollection.findOne({
+  const existingBookings = await bookingsCollection
+    .find({
     studioId: data.studioId,
     date: data.date,
-    startTime: data.startTime,
     status: { $in: ["Pending", "Confirmed"] },
+    })
+    .project<{ startTime: string }>({ startTime: 1, _id: 0 })
+    .toArray();
+  const requestedStart =
+    Number(data.startTime.slice(0, 2)) * 60 +
+    Number(data.startTime.slice(3, 5));
+  const overlaps = existingBookings.some((booking) => {
+    const bookedStart =
+      Number(booking.startTime.slice(0, 2)) * 60 +
+      Number(booking.startTime.slice(3, 5));
+    return requestedStart < bookedStart + 60 && bookedStart < requestedStart + 60;
   });
 
-  if (existingBooking) {
+  if (overlaps) {
     return res.status(409).send("This studio time is already booked");
   }
 
