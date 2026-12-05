@@ -1,4 +1,4 @@
-import express, { Request, Response } from "express";
+import express, { NextFunction, Request, Response } from "express";
 import { MongoClient, ObjectId } from "mongodb";
 import "dotenv/config";
 import cors from "cors";
@@ -11,7 +11,8 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 const app = express();
 const port = 8000;
 
-app.use(cors());
+const clientOrigin = process.env.CLIENT_URL ?? "http://localhost:3000";
+app.use(cors({ origin: clientOrigin }));
 app.use(express.json());
 
 const client = new MongoClient(process.env.MONGODB_URI as string);
@@ -31,55 +32,100 @@ const db = mongoClient?.db("StudioSpace");
 const studiosCollection = db?.collection("studios");
 const bookingsCollection = db?.collection("bookings");
 
-const verifyToken = async (req: Request, res: Response, next: () => void) => {
+if (bookingsCollection) {
+  await bookingsCollection.createIndex(
+    { studioId: 1, date: 1, startTime: 1 },
+    {
+      name: "active_booking_slot_unique",
+      unique: true,
+      partialFilterExpression: {
+        status: { $in: ["Pending", "Confirmed"] },
+      },
+    },
+  );
+}
+
+interface AuthenticatedRequest extends Request {
+  user?: {
+    email: string;
+  };
+}
+
+const verifyToken = async (
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction,
+) => {
   const authHeader = req.headers.authorization;
-  if (!authHeader) {
+  if (!authHeader?.startsWith("Bearer ")) {
     return res.status(401).send({ msg: "Unauthorized" });
   }
   const token = authHeader.split(" ")[1];
   if (!token) {
-    return res.status(403).send({ msg: "Unauthorizer" });
+    return res.status(403).send({ msg: "Unauthorized" });
   }
 
   const JWKS = createRemoteJWKSet(
-    new URL(`http://localhost:3000/api/auth/jwks`),
+    new URL(`${clientOrigin}/api/auth/jwks`),
   );
 
   try {
     const { payload } = await jwtVerify(token, JWKS);
+    if (typeof payload.email !== "string") {
+      return res.status(403).send({ msg: "Invalid token claims" });
+    }
+    req.user = { email: payload.email.toLowerCase() };
     next();
-  } catch (err) {
+  } catch {
     return res.status(403).send({ msg: "Invalid token" });
   }
 };
 
-app.post("/add-studio", verifyToken, async (req: Request, res: Response) => {
-  const data = req.body;
+app.post("/add-studio", verifyToken, async (req: AuthenticatedRequest, res: Response) => {
+  const data = req.body as Record<string, unknown>;
   const defaultHours = getDefaultStudioHours();
-  const openingTime = data.openingTime ?? defaultHours.openingTime;
-  const closingTime = data.closingTime ?? defaultHours.closingTime;
+  const openingTime =
+    typeof data.openingTime === "string"
+      ? data.openingTime
+      : defaultHours.openingTime;
+  const closingTime =
+    typeof data.closingTime === "string"
+      ? data.closingTime
+      : defaultHours.closingTime;
 
   if (!isValidStudioHours(openingTime, closingTime)) {
-    res.status(400).send("Closing time must be later than opening time");
-    return;
+    return res.status(400).send("Closing time must be later than opening time");
+  }
+  if (!studiosCollection) {
+    return res.status(503).send("Studio database unavailable");
   }
 
-  const result = await studiosCollection?.insertOne({
+  const result = await studiosCollection.insertOne({
     ...data,
+    ownerEmail: req.user!.email,
     openingTime,
     closingTime,
   });
-  res.send(result);
+  res.status(201).send(result);
 });
 
 app.get("/studios", verifyToken, async (req: Request, res: Response) => {
-  const result = await studiosCollection?.find().toArray();
+  const authReq = req as AuthenticatedRequest;
+  const filter =
+    typeof req.query.ownerEmail === "string"
+      ? { ownerEmail: authReq.user!.email }
+      : {};
+  const result = await studiosCollection?.find(filter).toArray();
   res.send(result);
 });
 
 app.get("/studio/:id", verifyToken, async (req: Request, res: Response) => {
   const { id } = req.params as { id: string };
+  if (!ObjectId.isValid(id)) {
+    return res.status(400).send("Invalid studio ID");
+  }
   const result = await studiosCollection?.findOne({ _id: new ObjectId(id) });
+  if (!result) return res.status(404).send("Studio not found");
   res.send(result);
 });
 
@@ -142,29 +188,53 @@ app.get("/studio/:id/availability", async (req: Request, res: Response) => {
   });
 });
 
-app.patch("/studio/:id", verifyToken, async (req: Request, res: Response) => {
+app.patch("/studio/:id", verifyToken, async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params as { id: string };
-  const updatedData = req.body;
+  if (!ObjectId.isValid(id)) {
+    return res.status(400).send("Invalid studio ID");
+  }
+  const body = req.body as Record<string, unknown>;
+  const updatedData: Record<string, unknown> = {};
+  const allowedFields = [
+    "title",
+    "description",
+    "location",
+    "category",
+    "imageUrl",
+    "gallery",
+    "hourlyRate",
+    "securityDeposit",
+    "amenities",
+    "hostName",
+    "openingTime",
+    "closingTime",
+  ];
+  for (const field of allowedFields) {
+    if (field in body) updatedData[field] = body[field];
+  }
   if ("openingTime" in updatedData || "closingTime" in updatedData) {
     const studio = await studiosCollection?.findOne({
       _id: new ObjectId(id),
+      ownerEmail: req.user!.email,
     });
     if (!studio) {
-      res.status(404).send("Studio not found");
-      return;
+      return res.status(404).send("Studio not found");
     }
 
     const openingTime =
-      updatedData.openingTime ??
-      studio.openingTime ??
-      getDefaultStudioHours().openingTime;
+      typeof updatedData.openingTime === "string"
+        ? updatedData.openingTime
+        : typeof studio.openingTime === "string"
+          ? studio.openingTime
+          : getDefaultStudioHours().openingTime;
     const closingTime =
-      updatedData.closingTime ??
-      studio.closingTime ??
-      getDefaultStudioHours().closingTime;
+      typeof updatedData.closingTime === "string"
+        ? updatedData.closingTime
+        : typeof studio.closingTime === "string"
+          ? studio.closingTime
+          : getDefaultStudioHours().closingTime;
     if (!isValidStudioHours(openingTime, closingTime)) {
-      res.status(400).send("Closing time must be later than opening time");
-      return;
+      return res.status(400).send("Closing time must be later than opening time");
     }
     updatedData.openingTime = openingTime;
     updatedData.closingTime = closingTime;
@@ -173,54 +243,72 @@ app.patch("/studio/:id", verifyToken, async (req: Request, res: Response) => {
   const result = await studiosCollection?.updateOne(
     {
       _id: new ObjectId(id),
+      ownerEmail: req.user!.email,
     },
     { $set: updatedData },
   );
+  if (!result?.matchedCount) {
+    return res.status(404).send("Studio not found or you do not own it");
+  }
   res.json(result);
 });
 
-app.delete("/studio/:id", verifyToken, async (req: Request, res: Response) => {
-  const { id } = req.params as { id: string };
-  const result = await studiosCollection?.deleteOne({ _id: new ObjectId(id) });
-  res.json(result);
-});
-
-app.patch("/booking/:id", async (req: Request, res: Response) => {
+app.delete("/studio/:id", verifyToken, async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params as { id: string };
   if (!ObjectId.isValid(id)) {
-    res.status(400).send("Invalid booking ID");
-    return;
+    return res.status(400).send("Invalid studio ID");
+  }
+  const result = await studiosCollection?.deleteOne({
+    _id: new ObjectId(id),
+    ownerEmail: req.user!.email,
+  });
+  if (!result?.deletedCount) {
+    return res.status(404).send("Studio not found or you do not own it");
+  }
+  res.json(result);
+});
+
+app.patch("/booking/:id", verifyToken, async (req: AuthenticatedRequest, res: Response) => {
+  const { id } = req.params as { id: string };
+  if (!ObjectId.isValid(id)) {
+    return res.status(400).send("Invalid booking ID");
   }
 
   const result = await bookingsCollection?.updateOne(
-    { _id: new ObjectId(id), status: "Pending" },
+    {
+      _id: new ObjectId(id),
+      bookerEmail: req.user!.email,
+      status: "Pending",
+    },
     { $set: { status: "Cancelled" } },
   );
 
   if (!result?.matchedCount) {
-    res.status(404).send("Pending booking not found");
-    return;
+    return res.status(404).send("Pending booking not found");
   }
 
   res.send(result);
 });
 
-app.post("/booking", async (req: Request, res: Response) => {
-  const data = req.body;
+app.post("/booking", verifyToken, async (req: AuthenticatedRequest, res: Response) => {
+  const data = req.body as Record<string, unknown>;
 
   if (!studiosCollection || !bookingsCollection) {
-    res.status(503).send("Studio or booking database unavailable");
-    return;
+    return res.status(503).send("Studio or booking database unavailable");
   }
 
   if (!data?.studioId || !data?.date || !data?.startTime) {
-    res.status(400).send("Studio, date, and start time are required");
-    return;
+    return res.status(400).send("Studio, date, and start time are required");
   }
 
-  if (!ObjectId.isValid(data.studioId)) {
-    res.status(400).send("Invalid studio ID");
-    return;
+  if (
+    typeof data.studioId !== "string" ||
+    typeof data.date !== "string" ||
+    typeof data.startTime !== "string" ||
+    !ObjectId.isValid(data.studioId) ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(data.date)
+  ) {
+    return res.status(400).send("Valid studio, date, and start time are required");
   }
 
   const studio = await studiosCollection.findOne(
@@ -228,8 +316,7 @@ app.post("/booking", async (req: Request, res: Response) => {
     { projection: { openingTime: 1, closingTime: 1 } },
   );
   if (!studio) {
-    res.status(404).send("Studio not found");
-    return;
+    return res.status(404).send("Studio not found");
   }
 
   const defaultHours = getDefaultStudioHours();
@@ -242,13 +329,11 @@ app.post("/booking", async (req: Request, res: Response) => {
       ? studio.closingTime
       : defaultHours.closingTime;
   if (!isValidStudioHours(openingTime, closingTime)) {
-    res.status(500).send("Studio has invalid opening hours");
-    return;
+    return res.status(500).send("Studio has invalid opening hours");
   }
 
   if (!getHourlySlots(openingTime, closingTime).includes(data.startTime)) {
-    res.status(400).send("The selected time is outside studio booking hours");
-    return;
+    return res.status(400).send("The selected time is outside studio booking hours");
   }
 
   const existingBooking = await bookingsCollection.findOne({
@@ -259,19 +344,34 @@ app.post("/booking", async (req: Request, res: Response) => {
   });
 
   if (existingBooking) {
-    res.status(409).send("This studio time is already booked");
-    return;
+    return res.status(409).send("This studio time is already booked");
   }
 
-  const result = await bookingsCollection.insertOne({
-    ...data,
-    status: "Pending",
-  });
-  res.status(201).send(result);
+  try {
+    const result = await bookingsCollection.insertOne({
+      ...data,
+      bookerEmail: req.user!.email,
+      status: "Pending",
+      bookedAt: new Date(),
+    });
+    return res.status(201).send(result);
+  } catch (error) {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      error.code === 11000
+    ) {
+      return res.status(409).send("This studio time is already booked");
+    }
+    throw error;
+  }
 });
 
-app.get("/bookings", verifyToken, async (req: Request, res: Response) => {
-  const result = await bookingsCollection?.find().toArray();
+app.get("/bookings", verifyToken, async (req: AuthenticatedRequest, res: Response) => {
+  const result = await bookingsCollection
+    ?.find({ bookerEmail: req.user!.email })
+    .toArray();
   res.send(result);
 });
 
