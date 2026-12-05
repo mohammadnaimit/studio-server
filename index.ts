@@ -11,7 +11,7 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 const app = express();
 const port = 8000;
 
-const clientOrigin = process.env.CLIENT_URL ?? "http://localhost:3000";
+const clientOrigin = process.env.CLIENT_URL;
 app.use(cors({ origin: clientOrigin }));
 app.use(express.json());
 
