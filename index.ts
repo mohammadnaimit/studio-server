@@ -115,7 +115,12 @@ app.get("/studios", verifyToken, async (req: Request, res: Response) => {
     typeof req.query.ownerEmail === "string"
       ? { ownerEmail: authReq.user!.email }
       : {};
-  const result = await studiosCollection?.find(filter).toArray();
+  const cursor = studiosCollection?.find(filter);
+  const limit = Number(req.query.limit);
+  if (cursor && Number.isInteger(limit) && limit > 0) {
+    cursor.limit(Math.min(limit, 100));
+  }
+  const result = await cursor?.toArray();
   res.send(result);
 });
 
